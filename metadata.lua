@@ -5,7 +5,7 @@ PLUGIN = {}
 --- 插件名（同时充当 SDK 名，供 vfox install/use/.vfox.toml 引用）
 PLUGIN.name = "mingw64"
 --- 插件版本
-PLUGIN.version = "0.1.0"
+PLUGIN.version = "0.2.0"
 --- 上游 SDK 出处（winlibs 官方仓库）
 PLUGIN.homepage = "https://github.com/brechtsanders/winlibs_mingw"
 --- 插件许可证
