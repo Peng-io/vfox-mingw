@@ -1,0 +1,158 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  VFOX_VERSION: "1.1.1"
+
+jobs:
+  format:
+    name: Format check (StyLua)
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Check Lua formatting
+        uses: JohnnyMorganz/stylua-action@v5
+        with:
+          token: ${{ secrets.GITHUB_TOKEN }}
+          version: v2.5.2
+          args: --check .
+
+  test-unix:
+    name: Test (ubuntu-latest)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Install vfox
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$HOME/.local/bin"
+          tmp="$(mktemp -d)"
+          curl -fsSL "https://github.com/version-fox/vfox/releases/download/v${VFOX_VERSION}/vfox_${VFOX_VERSION}_linux_x86_64.tar.gz" -o "$tmp/vfox.tar.gz"
+          tar -xzf "$tmp/vfox.tar.gz" -C "$tmp"
+          find "$tmp" -type f -name vfox -exec install -m 755 {} "$HOME/.local/bin/vfox" \;
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+
+      - name: Run offline unit tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          vfox -V
+          vfox plugin test .
+
+      - name: Check live Available and non-Windows PreInstall guard
+        shell: bash
+        run: |
+          set -euo pipefail
+          avail="$(vfox plugin run . Available --json)"
+          first_ver="$(echo "$avail" | python3 -c 'import json,sys; print(json.load(sys.stdin)[0]["version"])')"
+          echo "First available version: $first_ver"
+          if echo "$first_ver" | grep -q "snapshot"; then
+            echo "Expected latest stable release first, got $first_ver" >&2
+            exit 1
+          fi
+
+          if vfox plugin run . PreInstall --input '{"version":"latest"}' --offline --json >/dev/null 2>&1; then
+            echo "Expected PreInstall to reject non-Windows platform" >&2
+            exit 1
+          fi
+
+  verify-windows:
+    name: Verify (windows-latest)
+    runs-on: windows-latest
+    timeout-minutes: 15
+    env:
+      GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Install vfox
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $url = "https://github.com/version-fox/vfox/releases/download/v$($env:VFOX_VERSION)/vfox_$($env:VFOX_VERSION)_windows_x86_64.zip"
+          Invoke-WebRequest -Uri $url -OutFile "$env:RUNNER_TEMP\vfox.zip"
+          Expand-Archive "$env:RUNNER_TEMP\vfox.zip" -DestinationPath "$env:RUNNER_TEMP\vfox" -Force
+          $exe = Get-ChildItem "$env:RUNNER_TEMP\vfox" -Recurse -Filter vfox.exe | Select-Object -First 1
+          Split-Path $exe.FullName | Out-File -Append -Encoding utf8 "$env:GITHUB_PATH"
+
+      - name: Run offline unit tests
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          vfox -V
+          vfox plugin test .
+
+      - name: Check live Available and PreInstall resolution
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $avail = (vfox plugin run . Available --json | ConvertFrom-Json)
+          Write-Output "Top version: $($avail[0].version) ($($avail[0].note))"
+          if ($avail[0].version -match 'snapshot') {
+            throw "Expected stable release first, got $($avail[0].version)"
+          }
+
+          $latestInfo = (vfox plugin run . PreInstall --input '{"version":"latest"}' --json | ConvertFrom-Json)
+          Write-Output "latest -> $($latestInfo.version) | $($latestInfo.url)"
+          if ($latestInfo.version -match 'snapshot') {
+            throw "Expected latest not to resolve to snapshot: $($latestInfo.version)"
+          }
+          if ($latestInfo.url -match '-llvm-') {
+            throw "Expected pure-GCC zip over -llvm- zip: $($latestInfo.url)"
+          }
+          if ($latestInfo.sha256.Length -ne 64) {
+            throw "Expected 64-char sha256, got $($latestInfo.sha256)"
+          }
+
+          # 14.2.0 has an msvcrt-only release ahead of the ucrt release in upstream history
+          $r142 = (vfox plugin run . PreInstall --input '{"version":"14.2.0"}' --json | ConvertFrom-Json)
+          Write-Output "14.2.0 -> $($r142.version) | $($r142.url)"
+          if ($r142.url -notmatch 'mingw-w64ucrt') {
+            throw "Expected ucrt asset for 14.2.0, got $($r142.url)"
+          }
+
+      - name: Package, install and execute gcc/g++
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          Compress-Archive -Path metadata.lua,LICENSE,hooks,lib -DestinationPath "$env:RUNNER_TEMP\vfox-mingw.zip" -Force
+          vfox add --source "$env:RUNNER_TEMP\vfox-mingw.zip" --alias mingw64
+          vfox install mingw64@latest
+          $gccOut = (vfox exec mingw64@latest -- gcc --version | Out-String)
+          $gppOut = (vfox exec mingw64@latest -- g++ --version | Out-String)
+          Write-Output $gccOut
+          Write-Output $gppOut
+          if ($gccOut -notmatch 'MinGW-W64') {
+            throw "Unexpected gcc --version output: $gccOut"
+          }
+          if ($gppOut -notmatch 'Free Software Foundation') {
+            throw "Unexpected g++ --version output: $gppOut"
+          }
